@@ -3,13 +3,56 @@
    ============================================ */
 
 // ============ 数据层 ============
-let tasks = JSON.parse(localStorage.getItem('fa_tasks')) || [];
-let habits = JSON.parse(localStorage.getItem('fa_habits')) || [];
-let northStars = JSON.parse(localStorage.getItem('fa_northstars')) || [];
-let appData = JSON.parse(localStorage.getItem('fa_app')) || { lastOpenDate: null, todayNorthStar: null };
+// 说明：已安装的 PWA 与 Chrome 里打开的同一网址共用同一份 localStorage。
+// 旧版本在启动时把数据读进内存，之后每次保存都把“整份内存数据”写回去，
+// 所以一个很久以前打开、一直挂在后台的窗口（内存里是旧数据）只要保存一次，
+// 就会把另一个窗口新增的全部数据覆盖掉。
+// 现在用一个修订号 fa_rev 防止这种情况：只有当存储里的修订号与本窗口
+// 读取时一致才允许写入，否则先同步最新数据、拒绝用旧数据覆盖。
+let tasks = [];
+let habits = [];
+let northStars = [];
+let appData = { lastOpenDate: null, todayNorthStar: null };
+let nextId = 1;
+let loadedRev = 0; // 本窗口内存数据对应的修订号
 
 let currentPage = 'daily';
-let nextId = parseInt(localStorage.getItem('fa_nextId')) || 1;
+
+function safeParse(key, fallback) {
+    try {
+        const v = JSON.parse(localStorage.getItem(key));
+        return v == null ? fallback : v;
+    } catch (e) {
+        return fallback;
+    }
+}
+
+function readStoredRev() {
+    return parseInt(localStorage.getItem('fa_rev')) || 0;
+}
+
+function loadFromStorage() {
+    tasks = safeParse('fa_tasks', []);
+    habits = safeParse('fa_habits', []);
+    northStars = safeParse('fa_northstars', []);
+    appData = safeParse('fa_app', { lastOpenDate: null, todayNorthStar: null });
+    nextId = parseInt(localStorage.getItem('fa_nextId')) || 1;
+    loadedRev = readStoredRev();
+}
+
+function isStale() {
+    return readStoredRev() !== loadedRev;
+}
+
+// 如果其他窗口已写入更新的数据，则重新加载并刷新界面。返回是否发生了同步。
+function syncIfStale() {
+    if (!isStale()) return false;
+    loadFromStorage();
+    if (typeof renderPage === 'function' && content) renderPage();
+    return true;
+}
+
+loadFromStorage();
 
 // DOM 元素
 const menuBtn = document.getElementById('menuBtn');
@@ -40,6 +83,8 @@ let datePickerDay = new Date().getDate();
 
 // ============ 初始化 ============
 function init() {
+    dailySnapshot();
+    checkpoint('startup');
     performDailyReset();
     renderPage();
     bindEvents();
@@ -138,6 +183,7 @@ function toggleSidebar(show) {
 function submitQuickInput() {
     const text = quickInput.value.trim();
     if (!text) return;
+    syncIfStale(); // 确保在最新数据上追加，避免覆盖其他窗口的内容
     
     tasks.push({
         id: nextId++,
@@ -150,7 +196,7 @@ function submitQuickInput() {
         notes: null,
         createdAt: new Date().toISOString()
     });
-    saveAll();
+    if (!saveAll()) return; // 保存被拒绝时保留输入框内容，用户可直接再发一次
     quickInput.value = '';
     updateInboxBadge();
     showToast('✓ 已发送到收件箱');
@@ -1302,13 +1348,261 @@ function formatDate(isoStr) {
     return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
+// 保存全部数据。若本窗口数据已过期（其他窗口写过），拒绝覆盖并同步最新数据。
+// 返回 true 表示已保存，false 表示因数据过期被拒绝。
 function saveAll() {
-    localStorage.setItem('fa_tasks', JSON.stringify(tasks));
-    localStorage.setItem('fa_habits', JSON.stringify(habits));
-    localStorage.setItem('fa_northstars', JSON.stringify(northStars));
-    localStorage.setItem('fa_app', JSON.stringify(appData));
-    localStorage.setItem('fa_nextId', nextId);
+    if (isStale()) {
+        loadFromStorage();
+        if (content) renderPage();
+        showToast('⚠️ 数据已在另一个窗口更新，已同步为最新版本，请重新操作一次');
+        return false;
+    }
+
+    // 若本次保存会让任务数大幅减少，先留一份快照，防止误操作
+    const prevCount = safeParse('fa_tasks', []).length;
+    if (prevCount >= 10 && tasks.length < prevCount * 0.7) {
+        saveSnapshot('shrink', currentStoredData());
+    }
+
+    const newRev = loadedRev + 1;
+    try {
+        localStorage.setItem('fa_tasks', JSON.stringify(tasks));
+        localStorage.setItem('fa_habits', JSON.stringify(habits));
+        localStorage.setItem('fa_northstars', JSON.stringify(northStars));
+        localStorage.setItem('fa_app', JSON.stringify(appData));
+        localStorage.setItem('fa_nextId', nextId);
+        localStorage.setItem('fa_rev', newRev);
+        loadedRev = newRev;
+        if (++editsSinceCheckpoint >= CHECKPOINT_EVERY_EDITS) {
+            editsSinceCheckpoint = 0; // 同步清零，避免异步备份完成前重复触发
+            checkpoint('edits');
+        }
+    } catch (e) {
+        showToast('❌ 保存失败：存储空间不足，请尽快导出备份');
+        return false;
+    }
+    return true;
 }
+
+// ============ 自动检查点（本地备份，存于 IndexedDB） ============
+// 触发时机（数据没有变化时自动跳过，不会产生重复备份）：
+//   · 打开 App 时                      startup
+//   · App 切到后台 / 关闭时            background
+//   · 使用期间每 10 分钟               interval
+//   · 每累计 15 次修改                 edits
+//   · 每天第一次打开（长期保留）       daily
+//   · 任务数骤减、导入、清空、恢复之前 shrink / import / clear / restore
+//   · 手动创建                         manual
+// 自动类检查点最多保留 AUTO_LIMIT 份，其他类最多保留 KEEP_LIMIT 份，均只存在本机。
+const SNAPSHOT_DB = 'fa_snapshots';
+const AUTO_REASONS = ['startup', 'background', 'interval', 'edits'];
+const AUTO_LIMIT = 60;
+const KEEP_LIMIT = 40;
+const CHECKPOINT_INTERVAL_MS = 10 * 60 * 1000;
+const CHECKPOINT_EVERY_EDITS = 15;
+const REASON_TEXT = {
+    startup: '打开时', background: '切到后台', interval: '定时', edits: '多次修改后',
+    daily: '每日', manual: '手动', shrink: '数据骤减前', restore: '恢复前',
+    import: '导入前', clear: '清空前'
+};
+let editsSinceCheckpoint = 0;
+
+function currentStoredData() {
+    return {
+        tasks: safeParse('fa_tasks', []),
+        habits: safeParse('fa_habits', []),
+        northStars: safeParse('fa_northstars', []),
+        appData: safeParse('fa_app', { lastOpenDate: null, todayNorthStar: null }),
+        nextId: parseInt(localStorage.getItem('fa_nextId')) || 1
+    };
+}
+
+// 只比较用户内容（任务/习惯/语录），不比较“今日灯塔”等每日变化的字段
+function hashData(data) {
+    const str = JSON.stringify([data.tasks, data.habits, data.northStars]);
+    let h = 5381;
+    for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
+    return (h >>> 0).toString(36) + ':' + str.length;
+}
+
+function openSnapshotDB() {
+    return new Promise((resolve, reject) => {
+        if (!('indexedDB' in window)) return reject(new Error('no indexedDB'));
+        const req = indexedDB.open(SNAPSHOT_DB, 1);
+        req.onupgradeneeded = () => {
+            req.result.createObjectStore('snapshots', { keyPath: 'id', autoIncrement: true });
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    });
+}
+
+// 保存一份检查点。dedupe=true 时，若内容与上一份检查点相同则跳过。
+async function saveSnapshot(reason, data, dedupe = false) {
+    try {
+        if (!data.tasks.length && !data.habits.length && !data.northStars.length) return false;
+        const hash = hashData(data);
+        if (dedupe && localStorage.getItem('fa_lastCheckpointHash') === hash) return false;
+
+        // 与上一份检查点相比任务数骤减 → 标记为“可疑”，一键恢复时会跳过它
+        const lastCount = parseInt(localStorage.getItem('fa_lastCheckpointCount'));
+        const suspicious = lastCount >= 10 && data.tasks.length < lastCount * 0.7;
+
+        const db = await openSnapshotDB();
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction('snapshots', 'readwrite');
+            const store = tx.objectStore('snapshots');
+            store.add({ time: new Date().toISOString(), reason, hash, suspicious, data });
+            const allReq = store.getAll();
+            allReq.onsuccess = () => {
+                // 分两类分别清理最旧的检查点
+                const all = allReq.result;
+                const auto = all.filter(s => AUTO_REASONS.includes(s.reason));
+                const keep = all.filter(s => !AUTO_REASONS.includes(s.reason));
+                auto.slice(0, Math.max(0, auto.length - AUTO_LIMIT)).forEach(s => store.delete(s.id));
+                keep.slice(0, Math.max(0, keep.length - KEEP_LIMIT)).forEach(s => store.delete(s.id));
+            };
+            tx.oncomplete = resolve;
+            tx.onerror = () => reject(tx.error);
+        });
+        db.close();
+        localStorage.setItem('fa_lastCheckpointHash', hash);
+        localStorage.setItem('fa_lastCheckpointCount', data.tasks.length);
+        localStorage.setItem('fa_lastCheckpointTime', new Date().toISOString());
+        return true;
+    } catch (e) {
+        return false; /* 备份失败不影响主流程 */
+    }
+}
+
+// 自动检查点：始终备份“存储中的数据”（而不是本窗口内存），内容未变则跳过
+function checkpoint(reason) {
+    return saveSnapshot(reason, currentStoredData(), true);
+}
+
+async function listSnapshots() {
+    try {
+        const db = await openSnapshotDB();
+        const all = await new Promise((resolve, reject) => {
+            const req = db.transaction('snapshots').objectStore('snapshots').getAll();
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+        });
+        db.close();
+        return all.reverse(); // 最新在前
+    } catch (e) {
+        return [];
+    }
+}
+
+function dailySnapshot() {
+    const today = getToday();
+    if (localStorage.getItem('fa_lastSnapshotDate') === today) return;
+    localStorage.setItem('fa_lastSnapshotDate', today);
+    saveSnapshot('daily', currentStoredData());
+}
+
+function fmtTime(iso) {
+    const d = new Date(iso);
+    const p = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+async function renderSnapshotList() {
+    const box = document.getElementById('snapshotList');
+    const lastEl = document.getElementById('lastCheckpointTime');
+    if (lastEl) {
+        const t = localStorage.getItem('fa_lastCheckpointTime');
+        lastEl.textContent = t ? `最近一次备份：${fmtTime(t)}` : '尚未备份';
+    }
+    if (!box) return;
+    const snaps = await listSnapshots();
+    if (!snaps.length) {
+        box.innerHTML = '<div class="info-row"><span>暂无检查点（有数据后会自动生成）</span></div>';
+        return;
+    }
+    box.innerHTML = snaps.map(s => `<div class="settings-item" onclick="restoreSnapshot(${s.id})">
+            <span>${fmtTime(s.time)} · ${REASON_TEXT[s.reason] || s.reason} · ${s.data.tasks.length} 个任务${s.suspicious ? ' ⚠️' : ''}</span>
+            <span class="settings-arrow">↩️</span>
+        </div>`).join('');
+}
+
+async function applySnapshot(snap) {
+    syncIfStale();
+    await saveSnapshot('restore', currentStoredData());
+    tasks = snap.data.tasks || [];
+    habits = snap.data.habits || [];
+    northStars = snap.data.northStars || [];
+    appData = snap.data.appData || { lastOpenDate: null, todayNorthStar: null };
+    nextId = snap.data.nextId || 1;
+    if (saveAll()) {
+        localStorage.setItem('fa_lastCheckpointHash', hashData(snap.data));
+        localStorage.setItem('fa_lastCheckpointCount', snap.data.tasks.length);
+        showToast(`✓ 已恢复到 ${fmtTime(snap.time)} 的数据`);
+        renderPage();
+    }
+}
+
+// 恢复指定检查点
+async function restoreSnapshot(id) {
+    const snap = (await listSnapshots()).find(s => s.id === id);
+    if (!snap) return;
+    if (!confirm(`确定恢复到 ${fmtTime(snap.time)} 的检查点吗？\n\n检查点：${snap.data.tasks.length} 个任务\n当前：${tasks.length} 个任务\n\n当前数据会先自动备份，可随时再恢复回来。`)) {
+        return;
+    }
+    await applySnapshot(snap);
+}
+
+// 一键“检查点恢复”：恢复最近一份与当前数据不同、且不是在数据骤减后生成的检查点
+async function restoreLatestCheckpoint() {
+    syncIfStale();
+    const currentHash = hashData(currentStoredData());
+    const snaps = await listSnapshots();
+    const snap = snaps.find(s => !s.suspicious && (s.hash || hashData(s.data)) !== currentHash);
+    if (!snap) {
+        showToast(snaps.length ? '当前数据与最近的备份一致，无需恢复' : '还没有任何检查点');
+        return;
+    }
+    if (!confirm(`恢复到最近一次备份？\n\n备份时间：${fmtTime(snap.time)}（${REASON_TEXT[snap.reason] || snap.reason}）\n备份中：${snap.data.tasks.length} 个任务、${snap.data.habits.length} 个习惯\n当前：${tasks.length} 个任务、${habits.length} 个习惯\n\n当前数据会先自动备份，恢复错了可以在下方列表里再恢复回来。`)) {
+        return;
+    }
+    await applySnapshot(snap);
+}
+
+async function manualCheckpoint() {
+    syncIfStale();
+    const ok = await saveSnapshot('manual', currentStoredData());
+    showToast(ok ? '✓ 已创建检查点' : '没有可备份的数据');
+    if (currentPage === 'settings') renderSnapshotList();
+}
+
+// 自动检查点触发器
+setInterval(() => {
+    if (document.visibilityState === 'visible') checkpoint('interval');
+}, CHECKPOINT_INTERVAL_MS);
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') checkpoint('background');
+});
+window.addEventListener('pagehide', () => checkpoint('background'));
+
+// 请求持久化存储，避免浏览器在空间紧张时自动清理本应用数据
+if (navigator.storage && navigator.storage.persist) {
+    navigator.storage.persist().catch(() => {});
+}
+
+// 跨窗口同步：其他窗口写入后立即刷新本窗口数据
+window.addEventListener('storage', e => {
+    if (e.key === 'fa_rev' || e.key === null) syncIfStale();
+});
+// 从后台切回 / 从页面缓存恢复 / 获得焦点时检查数据是否过期
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') syncIfStale();
+});
+window.addEventListener('pageshow', () => syncIfStale());
+window.addEventListener('focus', () => syncIfStale());
+// 任何操作开始前都先确认数据是最新的（捕获阶段，早于业务处理）
+document.addEventListener('pointerdown', () => syncIfStale(), true);
+document.addEventListener('keydown', () => syncIfStale(), true);
 
 function showToast(msg) {
     const toast = document.createElement('div');
@@ -1336,6 +1630,14 @@ function renderSettings() {
         
         <div class="settings-section">
             <div class="settings-title">💾 数据管理</div>
+            <div class="settings-item" onclick="restoreLatestCheckpoint()">
+                <span>检查点恢复<br><small id="lastCheckpointTime" style="opacity:.6"></small></span>
+                <span class="settings-arrow">⏪</span>
+            </div>
+            <div class="settings-item" onclick="manualCheckpoint()">
+                <span>立即创建检查点</span>
+                <span class="settings-arrow">💾</span>
+            </div>
             <div class="settings-item" onclick="exportData()">
                 <span>导出数据</span>
                 <span class="settings-arrow">📤</span>
@@ -1348,6 +1650,11 @@ function renderSettings() {
                 <span>清空所有数据</span>
                 <span class="settings-arrow">🗑️</span>
             </div>
+        </div>
+        
+        <div class="settings-section">
+            <div class="settings-title">🛟 全部检查点（点击恢复到指定时间）</div>
+            <div id="snapshotList"><div class="info-row"><span>读取中…</span></div></div>
         </div>
         
         <div class="settings-section">
@@ -1381,6 +1688,7 @@ function renderSettings() {
             </div>
         </div>
     `;
+    renderSnapshotList();
 }
 
 // 夜间模式
@@ -1451,6 +1759,9 @@ function importData() {
                     return;
                 }
                 
+                // 导入前先保存当前数据快照
+                syncIfStale();
+                saveSnapshot('import', currentStoredData());
                 // 导入数据
                 tasks = data.tasks || [];
                 habits = data.habits || [];
@@ -1458,7 +1769,7 @@ function importData() {
                 appData = data.appData || { lastOpenDate: null, todayNorthStar: null };
                 nextId = data.nextId || 1;
                 
-                saveAll();
+                if (!saveAll()) return;
                 showToast('✓ 数据导入成功');
                 renderSettings();
                 
@@ -1482,14 +1793,16 @@ function clearAllData() {
         return;
     }
     
+    syncIfStale();
+    saveSnapshot('clear', currentStoredData());
     tasks = [];
     habits = [];
     northStars = [];
     appData = { lastOpenDate: null, todayNorthStar: null };
     nextId = 1;
     
-    saveAll();
-    showToast('✓ 所有数据已清空');
+    if (!saveAll()) return;
+    showToast('✓ 所有数据已清空（可用“检查点恢复”找回）');
     renderSettings();
 }
 
