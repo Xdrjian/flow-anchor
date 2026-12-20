@@ -1377,6 +1377,7 @@ function saveAll() {
             editsSinceCheckpoint = 0; // 同步清零，避免异步备份完成前重复触发
             checkpoint('edits');
         }
+        if (window.serverSyncNotify) serverSyncNotify(); // 已连接管家服务器时，稍后把这次改动同步上去
     } catch (e) {
         showToast('❌ 保存失败：存储空间不足，请尽快导出备份');
         return false;
@@ -1652,6 +1653,8 @@ function renderSettings() {
             </div>
         </div>
         
+        ${window.serverSyncSettingsHtml ? serverSyncSettingsHtml() : ''}
+
         <div class="settings-section">
             <div class="settings-title">🛟 全部检查点（点击恢复到指定时间）</div>
             <div id="snapshotList"><div class="info-row"><span>读取中…</span></div></div>
