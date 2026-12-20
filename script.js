@@ -1333,14 +1333,19 @@ function refreshNorthStar() {
 }
 
 // ============ 工具函数 ============
+// 按本机时区的日期（YYYY-MM-DD）。以前用的是 UTC 日期，在东八区要到早上 8 点才换日。
+function localDateStr(d) {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 function getToday() {
-    return new Date().toISOString().split('T')[0];
+    return localDateStr(new Date());
 }
 
 function getYesterday() {
     const d = new Date();
     d.setDate(d.getDate() - 1);
-    return d.toISOString().split('T')[0];
+    return localDateStr(d);
 }
 
 function formatDate(isoStr) {
