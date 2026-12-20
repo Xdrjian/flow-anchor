@@ -1,14 +1,16 @@
 // Service Worker - PWA 真正离线优先
-// 说明：用户数据只保存在本机 localStorage / IndexedDB，Service Worker 从不触碰用户数据。
+// 说明：用户数据保存在本机 localStorage / IndexedDB（连接管家服务器后由页面自己同步），Service Worker 从不触碰用户数据。
 // 这里只缓存程序文件（HTML/CSS/JS/图标）。
 // 策略：缓存优先 —— 启动时直接从本地缓存加载，完全不等待网络；
 // 有网时在后台静默检查新版本，下次打开时生效；没网时也完全不影响使用。
-const CACHE_NAME = 'flow-anchor-v3';
+const CACHE_NAME = 'flow-anchor-v4';
 const urlsToCache = [
     './',
     './index.html',
     './style.css',
     './script.js',
+    './xzy-sync.js',
+    './server-sync.js',
     './manifest.json',
     './icon-192.svg',
     './icon-512.svg'

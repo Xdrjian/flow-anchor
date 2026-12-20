@@ -1333,14 +1333,19 @@ function refreshNorthStar() {
 }
 
 // ============ 工具函数 ============
+// 按本机时区的日期（YYYY-MM-DD）。以前用的是 UTC 日期，在东八区要到早上 8 点才换日。
+function localDateStr(d) {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 function getToday() {
-    return new Date().toISOString().split('T')[0];
+    return localDateStr(new Date());
 }
 
 function getYesterday() {
     const d = new Date();
     d.setDate(d.getDate() - 1);
-    return d.toISOString().split('T')[0];
+    return localDateStr(d);
 }
 
 function formatDate(isoStr) {
@@ -1377,6 +1382,7 @@ function saveAll() {
             editsSinceCheckpoint = 0; // 同步清零，避免异步备份完成前重复触发
             checkpoint('edits');
         }
+        if (window.serverSyncNotify) serverSyncNotify(); // 已连接管家服务器时，稍后把这次改动同步上去
     } catch (e) {
         showToast('❌ 保存失败：存储空间不足，请尽快导出备份');
         return false;
@@ -1652,6 +1658,8 @@ function renderSettings() {
             </div>
         </div>
         
+        ${window.serverSyncSettingsHtml ? serverSyncSettingsHtml() : ''}
+
         <div class="settings-section">
             <div class="settings-title">🛟 全部检查点（点击恢复到指定时间）</div>
             <div id="snapshotList"><div class="info-row"><span>读取中…</span></div></div>
